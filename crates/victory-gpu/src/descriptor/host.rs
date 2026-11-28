@@ -479,17 +479,42 @@ impl TextureQueue {
         }
     }
 
-    /// Up to `max` of the slots whose next look is due at `frame`, the ones
-    /// due longest first.
+    /// Up to `max` of the slots whose next look is due at `frame`, in the
+    /// order to make them: three looks of the schedule
+    /// ([`RECHECK_FRAMES`]), then one of the periodic looks
+    /// (`VICTORY_HEAP_RECHECK_EVERY`), and so on; within a kind, the ones
+    /// due longest first, and when one kind has no more, the other fills
+    /// the rest.
+    /// With periodic looks every uploaded texture stays in the list, and
+    /// the periodic looks that are due are more than a pass makes. In the
+    /// order of their due frames alone, a texture just uploaded, the one
+    /// the title is most likely still filling, was looked at only after
+    /// all of them. The periodic looks keep a quarter of the pass, spread
+    /// over it, because a pass may also end at its time limit.
     fn rechecks_due(&self, frame: u64, max: usize) -> Vec<(u32, Recheck)> {
-        let mut due: Vec<(u32, Recheck)> = self
-            .rechecks
-            .iter()
-            .filter(|(_, r)| r.due <= frame)
-            .map(|(&index, &r)| (index, r))
-            .collect();
-        due.sort_unstable_by_key(|&(index, r)| (r.due, index));
-        due.truncate(max);
+        /// Looks of the schedule for each periodic look.
+        const SCHEDULED: usize = 3;
+        let mut scheduled: Vec<(u32, Recheck)> = Vec::new();
+        let mut periodic: Vec<(u32, Recheck)> = Vec::new();
+        for (&index, &r) in self.rechecks.iter().filter(|(_, r)| r.due <= frame) {
+            let through = usize::from(r.looks) >= RECHECK_FRAMES.len();
+            let kind = if through { &mut periodic } else { &mut scheduled };
+            kind.push((index, r));
+        }
+        scheduled.sort_unstable_by_key(|&(index, r)| (r.due, index));
+        periodic.sort_unstable_by_key(|&(index, r)| (r.due, index));
+        let (mut scheduled, mut periodic) = (scheduled.into_iter(), periodic.into_iter());
+        let mut due = Vec::with_capacity(max.min(scheduled.len() + periodic.len()));
+        while due.len() < max {
+            let before = due.len();
+            due.extend(scheduled.by_ref().take(SCHEDULED.min(max - due.len())));
+            if due.len() < max {
+                due.extend(periodic.next());
+            }
+            if due.len() == before {
+                break;
+            }
+        }
         due
     }
 
@@ -3514,6 +3539,50 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(recheck_gap(5, 0), None);
         assert_eq!(recheck_gap(255, 600), Some(600));
         assert_eq!(recheck_gap(255, 0), None);
+    }
+
+    /// With periodic looks every uploaded texture stays in the list, and the
+    /// periodic looks that are due are more than a pass makes. A texture
+    /// just uploaded is still looked at when its schedule says, not after
+    /// all of them, and the periodic looks keep a share of the pass.
+    #[test]
+    fn a_new_uploads_looks_do_not_wait_behind_the_periodic_ones() {
+        let mut q = TextureQueue::default();
+        let at = (0x1000, 64);
+        let through = RECHECK_FRAMES.len() as u8;
+        // 100 textures past the schedule, their periodic look due since frame 10.
+        for index in 0..100 {
+            q.rechecks.insert(index, Recheck { due: 10, at, print: 5, looks: through, uploaded: 1 });
+        }
+        // Three uploaded just now: their first look is due at frame 1000.
+        for index in 200..203 {
+            q.recheck(index, 1000 - RECHECK_FRAMES[0], at, 5);
+        }
+        let new = |due: &[(u32, Recheck)]| due.iter().filter(|d| d.0 >= 200).count();
+        let due = q.rechecks_due(1000, 8);
+        assert_eq!(due.len(), 8);
+        assert_eq!(new(&due), 3, "the new uploads' looks are in a pass of 8");
+        assert_eq!(new(&due[..4]), 3, "at its start: a pass may run out of time");
+        // More looks of the schedule than a pass makes: the periodic ones
+        // still get a quarter of it, spread over the pass.
+        for index in 300..400 {
+            q.recheck(index, 1000 - RECHECK_FRAMES[0], at, 5);
+        }
+        let due = q.rechecks_due(1000, 8);
+        assert_eq!(new(&due), 6);
+        assert_eq!(new(&due[..4]), 3);
+        // Within a kind, the ones due longest first.
+        q.rechecks.insert(50, Recheck { due: 5, at, print: 5, looks: through, uploaded: 1 });
+        q.recheck(250, 900, at, 5);
+        let due = q.rechecks_due(1000, 8);
+        assert_eq!(due[0].0, 250);
+        assert_eq!(due.iter().find(|d| d.0 < 200).map(|d| d.0), Some(50));
+        // Looks of one kind alone fill the pass.
+        let mut q = TextureQueue::default();
+        for index in 0..100 {
+            q.rechecks.insert(index, Recheck { due: 10, at, print: 5, looks: through, uploaded: 1 });
+        }
+        assert_eq!(q.rechecks_due(1000, 8).len(), 8);
     }
 
     /// The fingerprint of a texture's memory sees a change at its start, in
