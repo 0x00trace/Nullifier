@@ -93,7 +93,8 @@ pub(crate) fn example(key: &str) -> Option<&'static str> {
         "VICTORY_CARD_BUFFERS_MIN_MB" => Some("1 (MB)"),
         "VICTORY_CARD_BUFFERS_MIN_KB" => Some("64 (KiB): every buffer"),
         "VICTORY_SYNC_GROUPED" | "VICTORY_FILL_AHEAD" | "VICTORY_CULL_RANGES" => Some("1"),
-        "VICTORY_HEAP_RECHECK_EVERY" => Some("300, 600 or 1200 (frames)"),
+        "VICTORY_HEAP_RECHECK_EVERY" => Some("32, 300 or 600 (frames)"),
+        "VICTORY_HEAP_RECHECK_LOOKS" => Some("256 or 2048 (looks a frame)"),
         "VICTORY_LATE_WAIT" => Some("0 to 3"),
         "VICTORY_CARD_REHASH_RUNS" => Some("0, 1 or 2"),
         "VICTORY_INDIRECT_RUNS" | "VICTORY_INDIRECT_WINDOW" | "VICTORY_RELAY_QUEUE" => Some("1"),
@@ -154,6 +155,7 @@ pub(crate) const KNOWN_SWITCHES: &[(&str, &str)] = &[
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_SYNC_GROUPED", "1"),
     ("VICTORY_HEAP_RECHECK_EVERY", "600"),
+    ("VICTORY_HEAP_RECHECK_LOOKS", "2048"),
     ("VICTORY_TEXTURE_GUARD", "0"),
     ("VICTORY_KEEP_VIEWS", "0"),
     ("VICTORY_VIEW_GUARD", "0"),
@@ -250,7 +252,12 @@ pub(crate) fn describe(key: &str) -> Option<Desc> {
         "VICTORY_HEAP_RECHECK_EVERY" => d(
             "Look at streamed textures again",
             "An uploaded texture is checked for a few frames after loading, then not again. This keeps checking every N frames, so a texture the title rewrites later does not stay black or wrong. Costs a hash of those textures.",
-            "600 is once every ~10 s at 60 fps. Unset is off. Higher is cheaper, lower catches a change sooner.",
+            "600 is once every ~10 s at 60 fps. Unset is off. Higher is cheaper, lower catches a change sooner. 32 with a 16 GB NVIDIA card on Linux (linux-nvidia-16gb), together with 2048 looks a frame: one frame makes 256 looks unless that is raised, so each of about 25,000 textures is looked at once in 100 frames whatever this says.",
+        ),
+        "VICTORY_HEAP_RECHECK_LOOKS" => d(
+            "Looks at streamed textures per frame",
+            "How many uploaded textures one frame checks against the title's memory at most. More checks each texture sooner after it was loaded and lets the periodic checks reach every texture sooner; a check took about 3.5 µs on the machine that measured it.",
+            "Unset is 256. 2048 with a 16 GB NVIDIA card on Linux (linux-nvidia-16gb), with Look at streamed textures again at 32: about 1.7 ms a frame there.",
         ),
         "VICTORY_TEXTURE_GUARD" => d(
             "Check every texture every frame",

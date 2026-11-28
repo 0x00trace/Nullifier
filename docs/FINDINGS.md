@@ -2877,9 +2877,10 @@ the two switches read from `launcher/profiles.json`: 14.60 against 13.90
 fps. Over the four rounds the arms overlap: 13.25 to 14.60 fps without the
 switches, 12.70 to 14.40 with them.
 
-**Not in a profile yet.** No profile sets the two switches. Not measured:
-AMD cards, Windows, NVIDIA cards under 16 GB, and scenes after the opening,
-where more textures are uploaded and the looks take more of a frame.
+**In the profile.** `linux-nvidia-16gb` sets `VICTORY_HEAP_RECHECK_EVERY=32`
+and `VICTORY_HEAP_RECHECK_LOOKS=2048`. Not measured: AMD cards, Windows,
+NVIDIA cards under 16 GB, and scenes after the opening, where more textures
+are uploaded and the looks take more of a frame.
 
 **Still open.** A texture the title rewrites is drawn with its old contents
 until the next look finds it, 32 frames at most, and until its upload is
