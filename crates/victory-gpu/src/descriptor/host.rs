@@ -436,6 +436,49 @@ fn recheck_gap(looks: u8, every: u64) -> Option<u64> {
         .or((every > 0).then_some(every))
 }
 
+/// The looks at uploaded textures a pass makes at most
+/// (`VICTORY_HEAP_RECHECK_LOOKS`, default 256). A look took about 3.5 µs
+/// in the opening on an RTX 5080 machine, so the default spends under a
+/// millisecond a frame; with periodic looks
+/// (`VICTORY_HEAP_RECHECK_EVERY`) over some 25,000 uploaded textures it is
+/// this number, not the time limit, that decides how often each is seen.
+fn recheck_looks() -> usize {
+    static LOOKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LOOKS.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_RECHECK_LOOKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&looks| looks > 0)
+            .unwrap_or(256)
+    })
+}
+
+/// Since the start, for the frame line: looks of the schedule made;
+/// periodic looks made; the frames the looks of the schedule were made
+/// after they were due, summed, and the most for one look; microseconds
+/// spent looking; then the textures found changed, by the look that found
+/// them (the schedule's first to last, then the periodic looks).
+pub(crate) static RECHECK_STATS: [std::sync::atomic::AtomicU64; 6 + RECHECK_FRAMES.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6 + RECHECK_FRAMES.len()];
+
+/// `VICTORY_HEAP_RECHECK_AUDIT=<frames>` (diagnostics builds): every so
+/// many frames, every texture picked by index that was uploaded whole and
+/// is still listed is compared with the title's memory, and the ones that
+/// differ are counted: the textures whose host copy is out of date at
+/// that moment ([`HostHeap::texture_slots_audit`]). Unset or 0: no audit.
+fn audit_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") {
+            return 0;
+        }
+        std::env::var("VICTORY_HEAP_RECHECK_AUDIT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -446,6 +489,11 @@ pub(crate) struct TextureQueue {
     /// Kept apart: they wait for nothing, and a slot in here is not one
     /// that will be brought up to date anyway.
     rechecks: std::collections::BTreeMap<u32, Recheck>,
+    /// For the audit ([`audit_every`]): every slot uploaded whole, with its
+    /// memory, the fingerprint of it at the upload and the frame of the
+    /// upload, until the slot is written, changed or gone. Unlike
+    /// `rechecks`, a slot stays in here when its looks are over.
+    uploaded: std::collections::BTreeMap<u32, ((u64, u64), u64, u64)>,
     writes: u64,
 }
 
@@ -461,12 +509,22 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         self.rechecks.remove(&index);
+        self.uploaded.remove(&index);
         self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0 });
     }
 
     fn remove(&mut self, index: u32) {
         self.slots.remove(&index);
         self.rechecks.remove(&index);
+        self.uploaded.remove(&index);
+    }
+
+    /// Slot `index` was uploaded whole in `frame`, as
+    /// [`TextureQueue::recheck`] is told: kept for the audit.
+    fn uploaded_whole(&mut self, index: u32, frame: u64, at: (u64, u64), print: u64) {
+        if !self.slots.contains_key(&index) {
+            self.uploaded.insert(index, (at, print, frame));
+        }
     }
 
     /// Slot `index` was uploaded whole in `frame` from memory `at`, whose
@@ -617,6 +675,7 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         self.rechecks.remove(&index);
+        self.uploaded.remove(&index);
         self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0 });
     }
 
@@ -1053,6 +1112,9 @@ impl HostHeap {
     pub(crate) fn texture_slot_recheck(&self, index: u32, frame: u64, at: (u64, u64), print: u64) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         textures.recheck(index, frame, at, print);
+        if audit_every() > 0 {
+            textures.uploaded_whole(index, frame, at, print);
+        }
     }
 
     /// Looks again at slots uploaded whole: the title writes a texture's
@@ -1062,12 +1124,12 @@ impl HostHeap {
     /// rest of the run. A changed one goes back into the queue. Returns how
     /// many were unchanged and changed, and how many wait for a look.
     pub(crate) fn texture_slots_rechecked(&self, frame: u64) -> [u64; 3] {
-        /// Looks per pass (each reads 48 KiB), and the time they may take.
-        const MOST: usize = 256;
+        /// The time the looks of a pass may take (each reads 48 KiB at
+        /// most; their number: [`recheck_looks`]).
         const SPAN: std::time::Duration = std::time::Duration::from_millis(15);
         let (due, waiting) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (textures.rechecks_due(frame, MOST), textures.rechecks.len() as u64)
+            (textures.rechecks_due(frame, recheck_looks()), textures.rechecks.len() as u64)
         };
         let began = crate::clock::Stamp::now();
         let mut found = [0, 0, waiting];
@@ -1077,6 +1139,22 @@ impl HostHeap {
             }
             let changed = crate::texture::fingerprint(seen.at.0, seen.at.1) != seen.print;
             found[usize::from(changed)] += 1;
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                // Which look this is: of the schedule, or a periodic one.
+                let look = usize::from(seen.looks).min(RECHECK_FRAMES.len());
+                if look < RECHECK_FRAMES.len() {
+                    let late = frame.saturating_sub(seen.due);
+                    RECHECK_STATS[0].fetch_add(1, Relaxed);
+                    RECHECK_STATS[2].fetch_add(late, Relaxed);
+                    RECHECK_STATS[3].fetch_max(late, Relaxed);
+                } else {
+                    RECHECK_STATS[1].fetch_add(1, Relaxed);
+                }
+                if changed {
+                    RECHECK_STATS[5 + look].fetch_add(1, Relaxed);
+                }
+            }
             if changed {
                 static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1095,7 +1173,62 @@ impl HostHeap {
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             textures.rechecked(index, &seen, changed, frame);
         }
+        RECHECK_STATS[4].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         found
+    }
+
+    /// The audit of [`audit_every`]: compares every texture uploaded whole
+    /// that is still listed with the title's memory and logs how many
+    /// differ, and of those how many have a look to come
+    /// ([`HostHeap::texture_slots_rechecked`]) and how many have none.
+    /// It only counts: a texture that differs is uploaded again when a look
+    /// finds it, as without the audit. It reads every such texture at
+    /// once, so a run with it is no measure of the frame rate.
+    pub(crate) fn texture_slots_audit(&self, frame: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let every = audit_every();
+        if every == 0 {
+            return;
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let next = NEXT.load(Relaxed);
+        if frame < next || NEXT.compare_exchange(next, frame + every, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let listed: Vec<(((u64, u64), u64, u64), bool)> = {
+            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            textures
+                .uploaded
+                .iter()
+                .map(|(index, &upload)| (upload, textures.rechecks.contains_key(index)))
+                .collect()
+        };
+        let began = crate::clock::Stamp::now();
+        // Differ; their bytes; with a look to come; the frames since the
+        // upload of the oldest; and the ones whose memory is not all mapped
+        // now (streamed out: no stale picture of theirs is drawn).
+        let (mut stale, mut bytes, mut to_come, mut oldest, mut away) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        for &((at, print, uploaded), look) in &listed {
+            if crate::texture::mapped_bytes(at.0 as *const u8, at.1 as usize) < at.1 {
+                away += 1;
+                continue;
+            }
+            if crate::texture::fingerprint(at.0, at.1) != print {
+                stale += 1;
+                bytes += at.1;
+                to_come += u64::from(look);
+                oldest = oldest.max(frame.saturating_sub(uploaded));
+            }
+        }
+        tracing::info!(
+            "uploaded textures picked by index compared with title memory (VICTORY_HEAP_RECHECK_AUDIT={every}), frame {frame}: \
+             {stale} of {} differ ({} KiB of title memory): {to_come} have a look to come, {} have none; \
+             the oldest of them was uploaded {oldest} frames ago; {away} more are not all mapped now; {:.1} ms",
+            listed.len(),
+            bytes >> 10,
+            stale - to_come,
+            began.elapsed().as_secs_f64() * 1e3
+        );
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -1332,7 +1465,11 @@ impl HostHeap {
             }
         }
         self.unmake(&mut made, index);
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).rechecks.remove(&index);
+        {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            textures.rechecks.remove(&index);
+            textures.uploaded.remove(&index);
+        }
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -3583,6 +3720,34 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             q.rechecks.insert(index, Recheck { due: 10, at, print: 5, looks: through, uploaded: 1 });
         }
         assert_eq!(q.rechecks_due(1000, 8).len(), 8);
+    }
+
+    /// The audit's list keeps a slot uploaded whole when its looks are
+    /// over, and lets it go when the slot is written, changed or removed.
+    #[test]
+    fn the_audit_keeps_uploaded_slots_past_their_looks() {
+        let mut q = TextureQueue::default();
+        let at = (0x1000, 64);
+        for index in [7, 8, 9] {
+            q.recheck(index, 1, at, 5);
+            q.uploaded_whole(index, 1, at, 5);
+        }
+        // The schedule's looks at slot 7 all find it unchanged.
+        let mut frame = 1;
+        for wait in RECHECK_FRAMES {
+            frame += wait;
+            let seen = q.rechecks_due(frame, 9).into_iter().find(|d| d.0 == 7).map(|d| d.1);
+            q.rechecked(7, &seen.expect("a look is due"), false, frame);
+        }
+        assert!(!q.rechecks.contains_key(&7), "its looks are over");
+        assert_eq!(q.uploaded.get(&7), Some(&(at, 5, 1)), "and the audit still has it");
+        q.written(7, frame, frame, false);
+        q.changed(8, frame, frame);
+        q.remove(9);
+        assert!(q.uploaded.is_empty());
+        // A slot that waits in the queue is not listed as uploaded.
+        q.uploaded_whole(7, frame, at, 5);
+        assert!(q.uploaded.is_empty());
     }
 
     /// The fingerprint of a texture's memory sees a change at its start, in
