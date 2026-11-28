@@ -103,9 +103,14 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         // Plain arithmetic where a diagnostics switch names this program (by the hash the
         // log names it with, as `pipeline::shader` makes it).
-        let plain = victory_shader::emit::plain::for_program(&blake3::hash(c).to_hex()[..16]);
-        victory_shader::emit::plain::with(plain, || victory_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
+        let hash = blake3::hash(c).to_hex();
+        let plain = victory_shader::emit::plain::for_program(&hash[..16]);
+        // The wave-wide form where `VICTORY_WAVE_WIDE` names this program.
+        let wide = victory_shader::emit::wide::for_program(&hash[..16]);
+        victory_shader::emit::wide::with(wide, || {
+            victory_shader::emit::plain::with(plain, || victory_shader::emit::translate(c))
+        })
+        .map_err(|e| e.to_string())
     };
     match CACHE.get() {
         Some(cache) => cached(cache, build(), container, translate),

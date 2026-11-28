@@ -455,8 +455,10 @@ fn translate(
     // Diagnostics: plain arithmetic where `VICTORY_PLAIN_MUL` or `VICTORY_PLAIN_MINMAX` names
     // this container (`emit::plain`).
     let plain = emit::plain::for_program(&hash);
-    emit::plain::with(plain, || {
-        translate_programs(&container, programs, &example, t, checks)
+    // The wave-wide form where `VICTORY_WAVE_WIDE` names this container (`emit::wide`).
+    let wide = emit::wide::for_program(&hash);
+    emit::wide::with(wide, || {
+        emit::plain::with(plain, || translate_programs(&container, programs, &example, t, checks))
     });
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
